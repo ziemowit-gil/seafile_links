@@ -1,0 +1,199 @@
+/* seafile_links: styles matching the Elastic skin (light and dark mode) */
+
+.seafile-dialog {
+    --sf-bg: #fff;
+    --sf-fg: #2c363a;
+    --sf-muted: #5d6970;
+    --sf-border: #d4dbde;
+    --sf-hover: #eaf5fc;
+    --sf-accent: #00669b;
+    --sf-error: #b0170d;
+    --sf-ok: #2e6b26;
+    width: min(44rem, calc(100vw - 2rem));
+    max-height: calc(100vh - 2rem);
+    padding: 0;
+    border: 1px solid var(--sf-border);
+    border-radius: .25rem;
+    background: var(--sf-bg);
+    color: var(--sf-fg);
+    box-shadow: 0 .5rem 2rem rgba(0, 0, 0, .25);
+    overflow: hidden;
+}
+
+.seafile-dialog[open] { display: flex; flex-direction: column; }
+.seafile-dialog::backdrop { background: rgba(0, 0, 0, .45); }
+
+html.dark-mode .seafile-dialog {
+    --sf-bg: #21292c;
+    --sf-fg: #c5d1d3;
+    --sf-muted: #a9b5b8;
+    --sf-border: #3c4a50;
+    --sf-hover: #2f3a3f;
+    --sf-accent: #7fc4ef;
+    --sf-error: #ff8f87;
+    --sf-ok: #8fd17f;
+}
+
+.seafile-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem;
+    padding: .75rem 1rem;
+    border-bottom: 1px solid var(--sf-border);
+}
+
+.seafile-header h2 { margin: 0; font-size: 1.15rem; font-weight: 600; }
+
+.seafile-close {
+    min-width: 2.75rem;
+    min-height: 2.75rem;
+    border: 0;
+    background: transparent;
+    color: var(--sf-fg);
+    font-size: 1.6rem;
+    line-height: 1;
+    cursor: pointer;
+    border-radius: .25rem;
+}
+
+.seafile-close:hover { background: var(--sf-hover); }
+
+.seafile-status { padding: 0 1rem; min-height: 0; font-size: .9rem; }
+.seafile-status:not(:empty) { padding: .5rem 1rem; border-bottom: 1px solid var(--sf-border); }
+.seafile-status.is-error { color: var(--sf-error); font-weight: 600; }
+.seafile-status.is-ok { color: var(--sf-ok); }
+
+.seafile-body { padding: 1rem; overflow: auto; display: flex; flex-direction: column; gap: 1rem; }
+
+.seafile-dialog :focus-visible {
+    outline: 3px solid var(--sf-accent);
+    outline-offset: 2px;
+}
+
+.seafile-field { display: flex; flex-direction: column; gap: .25rem; }
+.seafile-field label, .seafile-modes legend { font-weight: 600; }
+.seafile-hint, .seafile-intro { margin: 0; color: var(--sf-muted); font-size: .875rem; }
+.seafile-check { display: flex; align-items: center; gap: .5rem; }
+
+.seafile-dialog input[aria-invalid="true"] { border-color: var(--sf-error); }
+
+.seafile-login { display: flex; flex-direction: column; gap: .75rem; }
+
+.seafile-modes { margin: 0; padding: 0; border: 0; display: flex; flex-direction: column; gap: .75rem; }
+.seafile-modes legend { margin-bottom: .5rem; font-size: 1rem; padding: 0; }
+
+.seafile-mode-switch { display: flex; flex-wrap: wrap; gap: .5rem; }
+.seafile-mode-option { position: relative; }
+.seafile-mode-option input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+
+.seafile-mode-option label {
+    display: inline-flex;
+    align-items: center;
+    min-height: 2.75rem;
+    padding: .375rem 1rem;
+    border: 1px solid var(--sf-border);
+    border-radius: .25rem;
+    cursor: pointer;
+    font-weight: 400;
+}
+
+.seafile-mode-option input:checked + label {
+    background: var(--sf-accent);
+    border-color: var(--sf-accent);
+    color: var(--sf-bg);
+    font-weight: 600;
+}
+
+.seafile-mode-option input:focus-visible + label { outline: 3px solid var(--sf-accent); outline-offset: 2px; }
+
+.seafile-link-options {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr));
+    gap: .75rem 1rem;
+}
+
+.seafile-link-options .seafile-check { grid-column: 1 / -1; }
+
+.seafile-nav { display: flex; flex-direction: column; gap: .5rem; }
+.seafile-tools { display: flex; flex-wrap: wrap; gap: .5rem; }
+.seafile-file-input { display: none; }
+
+.seafile-crumbs { display: flex; flex-wrap: wrap; align-items: center; margin: 0; padding: 0; list-style: none; font-size: .9rem; }
+.seafile-crumbs li { display: inline-flex; align-items: center; }
+.seafile-crumbs li + li::before { content: "/"; padding: 0 .375rem; color: var(--sf-muted); }
+.seafile-crumbs [aria-current] { font-weight: 600; }
+
+.seafile-crumb {
+    min-height: 2rem;
+    padding: 0 .25rem;
+    border: 0;
+    background: none;
+    color: var(--sf-accent);
+    text-decoration: underline;
+    cursor: pointer;
+}
+
+.seafile-list {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    border: 1px solid var(--sf-border);
+    border-radius: .25rem;
+    max-height: 22rem;
+    overflow: auto;
+}
+
+.seafile-list li + li { border-top: 1px solid var(--sf-border); }
+.seafile-empty { padding: 1rem; color: var(--sf-muted); text-align: center; }
+
+.seafile-item {
+    display: grid;
+    grid-template-columns: 1.5rem minmax(0, 1fr) auto auto;
+    align-items: center;
+    gap: .75rem;
+    width: 100%;
+    min-height: 2.75rem;
+    padding: .375rem .75rem;
+    border: 0;
+    background: transparent;
+    color: var(--sf-fg);
+    text-align: left;
+    cursor: pointer;
+}
+
+.seafile-item:hover:not(:disabled), .seafile-item:focus-visible { background: var(--sf-hover); }
+.seafile-item:focus-visible { outline-offset: -3px; }
+.seafile-item:disabled { cursor: not-allowed; color: var(--sf-muted); }
+
+.seafile-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.seafile-meta { color: var(--sf-muted); font-size: .8rem; white-space: nowrap; }
+.seafile-action { color: var(--sf-accent); font-size: .85rem; font-weight: 600; white-space: nowrap; }
+
+.seafile-icon::before {
+    font-family: Icons, "Font Awesome 5 Free", sans-serif;
+    font-weight: 900;
+    color: var(--sf-muted);
+}
+
+.seafile-item.is-dir .seafile-icon::before { content: "\f07b"; color: var(--sf-accent); }
+.seafile-item.is-file .seafile-icon::before { content: "\f15b"; }
+
+.seafile-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: .5rem; }
+
+.seafile-dialog [hidden] { display: none !important; }
+
+/* toolbar button (Elastic uses Font Awesome via the "Icons" font) */
+#compose-toolbar a.seafile-links:before,
+.toolbar a.button.seafile-links:before { content: "\f0ee"; }
+
+.seafile-attach-button { margin-left: .5rem; }
+
+@media (max-width: 480px) {
+    .seafile-item { grid-template-columns: 1.5rem minmax(0, 1fr) auto; }
+    .seafile-meta { display: none; }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+    .seafile-item, .seafile-mode-option label { transition: background-color .15s ease; }
+}

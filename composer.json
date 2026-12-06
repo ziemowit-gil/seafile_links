@@ -1,0 +1,26 @@
+{
+    "name": "feer/seafile_links",
+    "type": "roundcube-plugin",
+    "description": "Roundcube: insert Seafile files into a message as share links or attachments (\"From cloud\" button in compose).",
+    "keywords": ["roundcube", "seafile", "cloud", "attachments", "share links"],
+    "homepage": "https://github.com/ziemowit-gil/seafile_links",
+    "license": "GPL-3.0-or-later",
+    "authors": [
+        {
+            "name": "Fundacja FEER",
+            "homepage": "https://feer.org.pl"
+        }
+    ],
+    "require": {
+        "php": ">=8.2",
+        "ext-curl": "*",
+        "ext-json": "*",
+        "ext-mbstring": "*",
+        "roundcube/plugin-installer": ">=0.1.6"
+    },
+    "extra": {
+        "roundcube": {
+            "min-version": "1.6.0"
+        }
+    }
+}

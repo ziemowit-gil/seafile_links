@@ -1,0 +1,34 @@
+<?php
+
+// Copy to config.inc.php in this directory, or put the options into Roundcube's
+// config/config.inc.php.
+
+// Seafile server address for all users (e.g. 'https://cloud.example.org').
+// When set, users only connect their account (token or login) in Settings.
+// Empty: every user enters their own server address.
+$config['seafile_url'] = '';
+
+// Hosts users may enter as their own server (only when seafile_url is empty).
+// Empty array: any host. Recommended to limit, because the Roundcube server
+// sends requests to the address the user gives.
+$config['seafile_allowed_hosts'] = [];
+
+// Allow plain http:// server addresses (not recommended).
+$config['seafile_allow_http'] = false;
+
+// Default share link expiry in days (0 = never expires).
+$config['seafile_default_expire_days'] = 14;
+
+// Default mode in the "From cloud" dialog: 'link' or 'attachment'.
+// The user's last choice is remembered in the browser.
+$config['seafile_default_mode'] = 'link';
+
+// Largest file that may be downloaded from Seafile as an attachment.
+// The remaining room under max_message_size is enforced as well.
+$config['seafile_max_attachment_size'] = '25M';
+
+// Timeout in seconds for Seafile API calls (downloads and uploads get more).
+$config['seafile_timeout'] = 30;
+
+// Verify the Seafile TLS certificate. Turn off only for testing.
+$config['seafile_verify_ssl'] = true;
