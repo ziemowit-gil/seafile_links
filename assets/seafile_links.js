@@ -1,15 +1,18 @@
 /**
- * seafile_links: "From cloud" dialog for the Roundcube compose screen.
- * Plain ES2017+, no dependencies. All user/server strings go through
- * textContent or escapeHtml(), never raw innerHTML.
+ * seafile_links: "From cloud" dialog (Nextcloud and Seafile) for the Roundcube
+ * compose screen. Plain ES2017+, no dependencies. All user/server strings go
+ * through textContent or escapeHtml(), never raw innerHTML.
  *
  * @license GPL-3.0-or-later
  */
 (() => {
     'use strict';
 
-    const STORE_KEY = 'seafile_links.mode';
+    const MODE_KEY = 'seafile_links.mode';
+    const SOURCE_KEY = 'seafile_links.source';
     const FOCUSABLE = 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+    const POLL_MS = 2000;
+    const POLL_MAX_MS = 10 * 60 * 1000;
 
     const t = (key, vars) => {
         let s = rcmail.gettext(key, 'seafile_links');
@@ -56,21 +59,39 @@
 
     const joinPath = (dir, name) => (dir === '/' ? '' : dir) + '/' + name;
 
-    class SeafileDialog {
+    class CloudDialog {
         constructor() {
-            this.env = rcmail.env.seafile_links || {};
+            const env = rcmail.env.seafile_links || {};
+            this.env = env;
+            this.sources = (env.sources || []).filter((s) => s && s.id);
+            const savedSource = store.get(SOURCE_KEY);
+            this.source = (this.sources.find((s) => s.id === savedSource) || this.sources[0] || {}).id;
+            this.states = {};
+            this.sources.forEach((s) => {
+                this.states[s.id] = s.id === 'nextcloud'
+                    ? { view: 'dir', repo: null, path: '/', items: [] }
+                    : { view: 'repos', repo: null, path: '/', items: [] };
+            });
+            const savedMode = store.get(MODE_KEY);
+            this.mode = ['link', 'attachment'].includes(savedMode) ? savedMode : (env.default_mode || 'link');
             this.opener = null;
-            this.state = { repo: null, path: '/', items: [], view: 'repos' };
-            this.mode = ['link', 'attachment'].includes(store.get(STORE_KEY)) ? store.get(STORE_KEY) : (this.env.default_mode || 'link');
             this.busy = false;
+            this.pollTimer = null;
             this.build();
         }
+
+        get src() { return this.sources.find((s) => s.id === this.source) || {}; }
+
+        get state() { return this.states[this.source]; }
+
+        set state(value) { this.states[this.source] = value; }
 
         // ---------------- DOM ----------------
 
         build() {
             const titleId = 'seafile-dialog-title';
             this.status = el('div', { class: 'seafile-status', role: 'status', 'aria-live': 'polite', 'aria-atomic': 'true' });
+            this.sourceBar = el('div', { class: 'seafile-sources' });
             this.body = el('div', { class: 'seafile-body' });
 
             this.dialog = el('dialog', {
@@ -85,6 +106,7 @@
                     type: 'button', class: 'seafile-close', 'aria-label': t('close'), title: t('close'),
                     onclick: () => this.close(),
                 }, el('span', { 'aria-hidden': 'true', text: '×' }))),
+            this.sourceBar,
             this.status,
             this.body);
 
@@ -92,6 +114,41 @@
             this.dialog.addEventListener('keydown', (e) => this.trapFocus(e));
             this.dialog.addEventListener('click', (e) => { if (e.target === this.dialog) this.close(); });
             document.body.append(this.dialog);
+            this.renderSources();
+        }
+
+        renderSources() {
+            this.sourceBar.textContent = '';
+            this.sourceBar.hidden = this.sources.length < 2;
+            if (this.sources.length < 2) return;
+
+            const group = el('div', { class: 'seafile-source-switch' });
+            this.sources.forEach((s) => {
+                const id = 'seafile-source-' + s.id;
+                group.append(el('div', { class: 'seafile-mode-option' },
+                    el('input', {
+                        type: 'radio', name: 'seafile-source', id, value: s.id, checked: this.source === s.id,
+                        onchange: () => this.switchSource(s.id),
+                    }),
+                    el('label', { for: id, text: s.label })));
+            });
+
+            this.sourceBar.append(el('fieldset', { class: 'seafile-modes' },
+                el('legend', { text: t('source') }), group));
+        }
+
+        switchSource(id) {
+            if (id === this.source) return;
+            this.stopPolling();
+            this.source = id;
+            store.set(SOURCE_KEY, id);
+            this.showCurrent();
+        }
+
+        showCurrent() {
+            this.say('');
+            if (this.src.configured) this.load(this.state.repo, this.state.path, false);
+            else this.renderLogin();
         }
 
         trapFocus(e) {
@@ -114,12 +171,11 @@
             if (typeof this.dialog.showModal === 'function') this.dialog.showModal();
             else this.dialog.setAttribute('open', '');
             document.body.classList.add('seafile-dialog-open');
-
-            if (this.env.configured) this.load(this.state.repo, this.state.path);
-            else this.renderLogin();
+            this.showCurrent();
         }
 
         close() {
+            this.stopPolling();
             if (typeof this.dialog.close === 'function' && this.dialog.open) this.dialog.close();
             else this.dialog.removeAttribute('open');
             document.body.classList.remove('seafile-dialog-open');
@@ -144,10 +200,16 @@
             if (message) this.say(message);
         }
 
+        focusFirst(selector) {
+            const node = this.body.querySelector(selector);
+            if (node) node.focus();
+        }
+
         // ---------------- HTTP ----------------
 
         async call(action, { method = 'GET', params = {}, body = null } = {}) {
-            const query = method === 'GET' ? { ...params, _remote: 1 } : { _remote: 1 };
+            const source = this.source;
+            const query = method === 'GET' ? { source, ...params, _remote: 1 } : { _remote: 1 };
             const init = {
                 method,
                 credentials: 'same-origin',
@@ -156,14 +218,14 @@
             if (method !== 'GET') {
                 const fd = body instanceof FormData ? body : new FormData();
                 if (!(body instanceof FormData)) Object.entries(params).forEach(([k, v]) => fd.append(k, v));
+                fd.append('source', source);
                 fd.append('_token', rcmail.env.request_token);
                 init.body = fd;
             }
 
-            let res;
             let data = null;
             try {
-                res = await fetch(rcmail.url('plugin.' + action, query), init);
+                const res = await fetch(rcmail.url('plugin.' + action, query), init);
                 data = await res.json();
             } catch (e) {
                 throw Object.assign(new Error(t('error_connect')), { data: null });
@@ -171,17 +233,20 @@
 
             if (!data || !data.ok) {
                 if (data && data.auth_required) {
-                    this.env.configured = false;
-                    if (data.need_url === false || data.need_url === true) this.env.has_url = !data.need_url;
+                    const src = this.sources.find((s) => s.id === source);
+                    if (src) {
+                        src.configured = false;
+                        if (data.need_url === false || data.need_url === true) src.has_url = !data.need_url;
+                    }
                 }
-                throw Object.assign(new Error((data && data.error) || t('error_api')), { data });
+                throw Object.assign(new Error((data && data.error) || t('error_api')), { data, source });
             }
             return data;
         }
 
         handleError(err) {
             this.setBusy(false);
-            if (err.data && err.data.auth_required) {
+            if (err.data && err.data.auth_required && err.source === this.source) {
                 this.renderLogin(err.message);
                 return;
             }
@@ -192,15 +257,99 @@
 
         renderLogin(message) {
             this.body.textContent = '';
+            if (this.source === 'nextcloud') this.renderNextcloudLogin();
+            else this.renderSeafileLogin();
+            if (message) this.say(message, 'error');
+        }
+
+        renderNextcloudLogin() {
+            const label = this.src.label;
+            const manual = el('p', { class: 'seafile-hint', hidden: true });
+            const button = el('button', {
+                type: 'button', class: 'btn btn-primary', text: t('nc_connect', { name: label }),
+                onclick: () => this.connectNextcloud(manual),
+            });
+
+            this.body.append(el('div', { class: 'seafile-login' },
+                el('p', { class: 'seafile-intro', text: t('nc_intro', { name: label }) }),
+                el('p', { class: 'seafile-hint', text: t('nc_hint', { name: label }) }),
+                manual,
+                el('div', { class: 'seafile-actions' },
+                    button,
+                    el('button', { type: 'button', class: 'btn btn-secondary', text: t('cancel'), onclick: () => this.close() }))));
+            button.focus();
+        }
+
+        async connectNextcloud(manual) {
+            this.stopPolling();
+            // open the window in the click handler, otherwise popup blockers step in
+            let popup = window.open('', 'seafile_nc_login', 'popup,width=600,height=780');
+            this.setBusy(true, t('nc_opening'));
+            try {
+                const data = await this.call('seafile_nc_connect', { method: 'POST' });
+                if (!/^https:\/\//i.test(data.url)) throw new Error(t('error_nc_connect'));
+
+                if (popup && !popup.closed) {
+                    try { popup.location.href = data.url; } catch (e) { popup = null; }
+                }
+                manual.textContent = '';
+                manual.append(t('nc_manual') + ' ', el('a', { href: data.url, target: '_blank', rel: 'noopener', text: t('nc_manual_link') }));
+                manual.hidden = false;
+
+                this.setBusy(false);
+                this.say(t('nc_waiting', { name: this.src.label }));
+                this.pollNextcloud(popup, Date.now());
+            } catch (err) {
+                if (popup && !popup.closed) popup.close();
+                this.handleError(err);
+            }
+        }
+
+        pollNextcloud(popup, started) {
+            const source = this.source;
+            const tick = async () => {
+                if (Date.now() - started > POLL_MAX_MS) {
+                    this.say(t('nc_expired'), 'error');
+                    return;
+                }
+                try {
+                    const data = await this.call('seafile_nc_poll', { method: 'POST' });
+                    if (source !== this.source) return;
+                    if (data.status === 'done') {
+                        if (popup && !popup.closed) popup.close();
+                        this.src.configured = true;
+                        this.say(t('nc_connected', { name: this.src.label }), 'ok');
+                        this.load(null, '/');
+                        return;
+                    }
+                    if (data.status === 'expired') {
+                        this.say(t('nc_expired'), 'error');
+                        return;
+                    }
+                    this.pollTimer = window.setTimeout(tick, POLL_MS);
+                } catch (err) {
+                    this.say(err.message, 'error');
+                }
+            };
+            this.pollTimer = window.setTimeout(tick, POLL_MS);
+        }
+
+        stopPolling() {
+            if (this.pollTimer) window.clearTimeout(this.pollTimer);
+            this.pollTimer = null;
+        }
+
+        renderSeafileLogin() {
+            const src = this.src;
             const fields = [];
 
             const field = (id, label, attrs) => el('div', { class: 'seafile-field' },
                 el('label', { for: id, text: label }),
                 el('input', { id, class: 'form-control', ...attrs }));
 
-            if (!this.env.global_url) {
+            if (!src.global_url) {
                 fields.push(field('seafile-login-url', t('server_url'), {
-                    type: 'url', name: 'url', required: !this.env.has_url, placeholder: 'https://cloud.example.org', autocomplete: 'url',
+                    type: 'url', name: 'url', required: !src.has_url, placeholder: 'https://cloud.example.org', autocomplete: 'url',
                 }));
             }
             fields.push(field('seafile-login-user', t('username'), { type: 'text', name: 'username', required: true, autocomplete: 'username' }));
@@ -211,9 +360,9 @@
             fields.push(otp);
 
             const form = el('form', { class: 'seafile-login', novalidate: true },
-                el('p', { class: 'seafile-intro', text: t('login_intro') }),
+                el('p', { class: 'seafile-intro', text: t('login_intro', { name: src.label }) }),
                 ...fields,
-                el('p', { class: 'seafile-hint', id: 'seafile-login-hint', text: t('login_hint') }),
+                el('p', { class: 'seafile-hint', text: t('login_hint') }),
                 el('div', { class: 'seafile-actions' },
                     el('button', { type: 'submit', class: 'btn btn-primary', text: t('login') }),
                     el('button', { type: 'button', class: 'btn btn-secondary', text: t('cancel'), onclick: () => this.close() })));
@@ -233,10 +382,10 @@
                 try {
                     await this.call('seafile_auth', { method: 'POST', params });
                     form.querySelector('input[name="password"]').value = '';
-                    this.env.configured = true;
-                    this.env.has_url = true;
+                    src.configured = true;
+                    src.has_url = true;
                     this.setBusy(false);
-                    this.say(t('login_ok'), 'ok');
+                    this.say(t('login_ok', { name: src.label }), 'ok');
                     this.load(null, '/');
                 } catch (err) {
                     this.setBusy(false);
@@ -251,37 +400,39 @@
             });
 
             this.body.append(form);
-            if (message) this.say(message, 'error');
-            (form.querySelector('input:not([value])') || form.querySelector('input')).focus();
+            form.querySelector('input').focus();
         }
 
         // ---------------- Browser ----------------
 
-        async load(repo, path) {
+        async load(repo, path, focusList = true) {
+            const source = this.source;
             this.setBusy(true, t('loading'));
             try {
-                const data = repo
-                    ? await this.call('seafile_browse', { params: { repo_id: repo.id, path } })
-                    : await this.call('seafile_browse');
-                this.state = repo
-                    ? { view: 'dir', repo, path: data.path, items: data.items }
-                    : { view: 'repos', repo: null, path: '/', items: data.items };
+                let data;
+                if (source === 'nextcloud') data = await this.call('seafile_browse', { params: { path } });
+                else if (repo) data = await this.call('seafile_browse', { params: { repo_id: repo.id, path } });
+                else data = await this.call('seafile_browse');
+
+                if (source !== this.source) return;
+                this.state = data.type === 'repos'
+                    ? { view: 'repos', repo: null, path: '/', items: data.items }
+                    : { view: 'dir', repo: repo || null, path: data.path, items: data.items };
                 this.setBusy(false);
-                this.renderBrowser();
+                this.renderBrowser(focusList);
                 const count = data.items.length;
                 this.say(count ? t('loaded', { n: count }) : t('empty'));
             } catch (err) {
-                this.handleError(err);
+                if (err.source === this.source) this.handleError(err);
             }
         }
 
-        renderBrowser() {
-            const focusList = this.body.contains(document.activeElement) || !this.body.firstChild;
+        renderBrowser(focusList) {
             this.body.textContent = '';
             this.body.append(this.renderModes(), this.renderNav(), this.renderList(), this.renderFooter());
             this.syncMode();
             if (focusList) {
-                const first = this.body.querySelector('.seafile-list button') || this.body.querySelector('.seafile-back');
+                const first = this.body.querySelector('.seafile-list button:not(:disabled)') || this.body.querySelector('.seafile-back');
                 if (first) first.focus();
             }
         }
@@ -292,7 +443,7 @@
                 return el('div', { class: 'seafile-mode-option' },
                     el('input', {
                         type: 'radio', name: 'seafile-mode', id, value, checked: this.mode === value,
-                        onchange: () => { this.mode = value; store.set(STORE_KEY, value); this.syncMode(); },
+                        onchange: () => { this.mode = value; store.set(MODE_KEY, value); this.syncMode(); },
                     }),
                     el('label', { for: id, text: label }));
             };
@@ -332,7 +483,16 @@
             this.body.querySelectorAll('.seafile-list .seafile-action').forEach((n) => {
                 n.textContent = this.mode === 'link' ? t('action_link') : t('action_attach');
             });
-            if (this.folderLink) this.folderLink.hidden = this.mode !== 'link' || this.state.view !== 'dir';
+            if (this.folderLink) {
+                const { view, path } = this.state;
+                const rootOfNextcloud = this.source === 'nextcloud' && path === '/';
+                this.folderLink.hidden = this.mode !== 'link' || view !== 'dir' || rootOfNextcloud;
+            }
+        }
+
+        atRoot() {
+            const { view, path } = this.state;
+            return view === 'repos' || (this.source === 'nextcloud' && path === '/');
         }
 
         renderNav() {
@@ -342,25 +502,31 @@
                 current
                     ? el('span', { 'aria-current': 'location', text: label })
                     : el('button', { type: 'button', class: 'seafile-crumb', onclick: onClick, text: label }));
+            const parts = path.split('/').filter(Boolean);
+            const addParts = (target) => parts.forEach((part, i) => {
+                const p = '/' + parts.slice(0, i + 1).join('/');
+                crumbs.append(crumb(part, () => this.load(target, p), i === parts.length - 1));
+            });
 
-            crumbs.append(crumb(t('libraries'), () => this.load(null, '/'), view === 'repos'));
-            if (repo) {
-                const parts = path.split('/').filter(Boolean);
-                crumbs.append(crumb(repo.name, () => this.load(repo, '/'), !parts.length));
-                parts.forEach((part, i) => {
-                    const target = '/' + parts.slice(0, i + 1).join('/');
-                    crumbs.append(crumb(part, () => this.load(repo, target), i === parts.length - 1));
-                });
+            if (this.source === 'nextcloud') {
+                crumbs.append(crumb(this.src.label, () => this.load(null, '/'), !parts.length));
+                addParts(null);
+            } else {
+                crumbs.append(crumb(t('libraries'), () => this.load(null, '/'), view === 'repos'));
+                if (repo) {
+                    crumbs.append(crumb(repo.name, () => this.load(repo, '/'), !parts.length));
+                    addParts(repo);
+                }
             }
 
             const back = el('button', {
-                type: 'button', class: 'btn btn-secondary seafile-back', disabled: view === 'repos',
+                type: 'button', class: 'btn btn-secondary seafile-back', disabled: this.atRoot(),
                 onclick: () => this.goUp(),
             }, el('span', { 'aria-hidden': 'true', text: '← ' }), t('back'));
 
             const tools = el('div', { class: 'seafile-tools' }, back);
 
-            if (view === 'dir' && repo && repo.writable !== false) {
+            if (view === 'dir' && (!repo || repo.writable !== false)) {
                 const input = el('input', { type: 'file', class: 'seafile-file-input', tabindex: '-1', 'aria-hidden': 'true' });
                 input.addEventListener('change', () => { if (input.files.length) this.upload(input.files[0]); });
                 tools.append(input, el('button', {
@@ -375,8 +541,8 @@
 
         goUp() {
             const { repo, path } = this.state;
-            if (!repo) return;
-            if (path === '/') { this.load(null, '/'); return; }
+            if (this.atRoot()) return;
+            if (this.source !== 'nextcloud' && path === '/') { this.load(null, '/'); return; }
             this.load(repo, path.replace(/\/[^/]+$/, '') || '/');
         }
 
@@ -419,7 +585,10 @@
         renderFooter() {
             this.folderLink = el('button', {
                 type: 'button', class: 'btn btn-secondary', text: t('link_folder'),
-                onclick: () => this.insertLink(this.state.path, this.state.path === '/' ? this.state.repo.name : this.state.path.split('/').pop()),
+                onclick: () => {
+                    const { path, repo } = this.state;
+                    this.insertLink(path, path === '/' && repo ? repo.name : path.split('/').pop());
+                },
             });
             return el('div', { class: 'seafile-actions' },
                 this.folderLink,
@@ -433,6 +602,12 @@
             if (item.type === 'dir') { this.load(this.state.repo, path); return; }
             if (this.mode === 'attachment') this.attach(path, item);
             else this.insertLink(path, item.name);
+        }
+
+        target(path) {
+            const params = { path };
+            if (this.source !== 'nextcloud' && this.state.repo) params.repo_id = this.state.repo.id;
+            return params;
         }
 
         // ---------------- Actions ----------------
@@ -456,7 +631,7 @@
             try {
                 const data = await this.call('seafile_share', {
                     method: 'POST',
-                    params: { repo_id: this.state.repo.id, path, expire_days: String(expire), password },
+                    params: { ...this.target(path), expire_days: String(expire), password },
                 });
                 if (!/^https?:\/\//i.test(data.url)) throw new Error(t('error_share'));
 
@@ -518,7 +693,7 @@
             try {
                 const data = await this.call('seafile_attach', {
                     method: 'POST',
-                    params: { _id: rcmail.env.compose_id, repo_id: this.state.repo.id, path },
+                    params: { _id: rcmail.env.compose_id, ...this.target(path) },
                 });
                 if (rcmail.env.attachments && rcmail.env.attachments[uploadId]) {
                     rcmail.add2attachment_list(data.id, data.attachment, uploadId);
@@ -538,8 +713,7 @@
 
         async upload(file) {
             const fd = new FormData();
-            fd.append('repo_id', this.state.repo.id);
-            fd.append('path', this.state.path);
+            Object.entries(this.target(this.state.path)).forEach(([k, v]) => fd.append(k, v));
             fd.append('file', file, file.name);
 
             this.setBusy(true, t('uploading', { name: file.name }));
@@ -558,12 +732,12 @@
 
     let dialog = null;
     const openDialog = (opener) => {
-        if (!dialog) dialog = new SeafileDialog();
+        if (!dialog) dialog = new CloudDialog();
         dialog.open(opener instanceof Element ? opener : document.activeElement);
     };
 
     rcmail.addEventListener('init', () => {
-        if (rcmail.env.action !== 'compose') return;
+        if (rcmail.env.action !== 'compose' || !rcmail.env.seafile_links) return;
 
         rcmail.register_command('plugin.seafile_links', (props, obj) => openDialog(obj), true);
 

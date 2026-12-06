@@ -3,6 +3,27 @@
 // Copy to config.inc.php in this directory, or put the options into Roundcube's
 // config/config.inc.php.
 
+// Sources shown in the "From cloud" dialog, in this order: 'nextcloud', 'seafile'.
+// 'nextcloud' needs seafile_nextcloud_url.
+$config['seafile_sources'] = ['seafile'];
+
+// Nextcloud server (e.g. 'https://cloud.example.org') and its name in the dialog.
+$config['seafile_nextcloud_url'] = '';
+$config['seafile_nextcloud_label'] = 'Nextcloud';
+
+// Name of the app password ("device") created by Login Flow v2 in Nextcloud.
+// Empty: "Roundcube (<host>)".
+$config['seafile_nextcloud_app_name'] = '';
+
+// User preference holding the Nextcloud login, in the format used by the
+// nextcloud_attachments plugin (['loginName' => …, 'appPassword' => …]), so one
+// connection serves both plugins. Note: that format is stored unencrypted.
+// Empty string: this plugin keeps its own login, encrypted with des_key.
+$config['seafile_nextcloud_login_pref'] = 'nextcloud_login';
+
+// Name of the Seafile source in the dialog.
+$config['seafile_label'] = 'Seafile';
+
 // Seafile server address for all users (e.g. 'https://cloud.example.org').
 // When set, users only connect their account (token or login) in Settings.
 // Empty: every user enters their own server address.

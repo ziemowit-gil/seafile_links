@@ -59,6 +59,10 @@ html.dark-mode .seafile-dialog {
 
 .seafile-close:hover { background: var(--sf-hover); }
 
+.seafile-sources { padding: .75rem 1rem 0; }
+.seafile-sources .seafile-modes legend { margin-bottom: .375rem; }
+.seafile-source-switch { display: flex; flex-wrap: wrap; gap: .5rem; }
+
 .seafile-status { padding: 0 1rem; min-height: 0; font-size: .9rem; }
 .seafile-status:not(:empty) { padding: .5rem 1rem; border-bottom: 1px solid var(--sf-border); }
 .seafile-status.is-error { color: var(--sf-error); font-weight: 600; }

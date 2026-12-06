@@ -3,12 +3,12 @@
 declare(strict_types=1);
 
 /**
- * Seafile links ("Z chmury")
+ * Cloud files in compose ("Z chmury"): Nextcloud and Seafile
  *
- * Adds a "From cloud" button to the compose screen. Files from Seafile can be
- * inserted into the message as share links or attached as regular attachments.
- * All Seafile API calls are proxied by this plugin: the API token never reaches
- * the browser.
+ * Adds a "From cloud" button to the compose screen. Files from Nextcloud
+ * (WebDAV + OCS shares) and Seafile (REST API) can be inserted into the
+ * message as share links or attached as regular attachments. All cloud calls
+ * are proxied by this plugin: tokens and app passwords never reach the browser.
  *
  * @license GPL-3.0-or-later
  */
@@ -18,7 +18,9 @@ class seafile_links extends rcube_plugin
 
     private const PREF_URL = 'seafile_user_url';
     private const PREF_TOKEN = 'seafile_user_token';
+    private const PREF_NC_OWN = 'seafile_nc_login';
     private const REPO_ID_RE = '/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i';
+    private const FLOW_TTL = 600;
 
     private rcmail $rc;
 
@@ -35,6 +37,8 @@ class seafile_links extends rcube_plugin
         $this->register_action('plugin.seafile_share', [$this, 'action_share']);
         $this->register_action('plugin.seafile_attach', [$this, 'action_attach']);
         $this->register_action('plugin.seafile_upload', [$this, 'action_upload']);
+        $this->register_action('plugin.seafile_nc_connect', [$this, 'action_nc_connect']);
+        $this->register_action('plugin.seafile_nc_poll', [$this, 'action_nc_poll']);
 
         $this->add_hook('preferences_list', [$this, 'preferences_list']);
         $this->add_hook('preferences_save', [$this, 'preferences_save']);
@@ -50,6 +54,11 @@ class seafile_links extends rcube_plugin
 
     private function compose_ui(): void
     {
+        $sources = $this->sources();
+        if (!$sources) {
+            return;
+        }
+
         $this->include_stylesheet('assets/seafile_links.css');
         $this->include_script('assets/seafile_links.js');
 
@@ -65,12 +74,29 @@ class seafile_links extends rcube_plugin
             'aria-haspopup' => 'dialog',
         ], 'toolbar');
 
+        $env = [];
+        foreach ($sources as $id) {
+            if ($id === 'nextcloud') {
+                $env[] = [
+                    'id' => 'nextcloud',
+                    'label' => $this->source_label('nextcloud'),
+                    'configured' => $this->nc_creds() !== null,
+                ];
+            } else {
+                $env[] = [
+                    'id' => 'seafile',
+                    'label' => $this->source_label('seafile'),
+                    'configured' => $this->get_token() !== null && $this->get_url() !== null,
+                    'global_url' => $this->global_url() !== null,
+                    'has_url' => $this->get_url() !== null,
+                ];
+            }
+        }
+
         $mode = (string) $this->rc->config->get('seafile_default_mode', 'link');
 
         $this->rc->output->set_env('seafile_links', [
-            'configured' => $this->get_token() !== null && $this->get_url() !== null,
-            'global_url' => $this->global_url() !== null,
-            'has_url' => $this->get_url() !== null,
+            'sources' => $env,
             'default_mode' => in_array($mode, ['link', 'attachment'], true) ? $mode : 'link',
             'default_expire' => max(0, (int) $this->rc->config->get('seafile_default_expire_days', 14)),
             'max_attachment' => $this->max_attachment_bytes(),
@@ -78,13 +104,46 @@ class seafile_links extends rcube_plugin
         ]);
     }
 
+    /** Enabled sources in display order. @return list<string> */
+    private function sources(): array
+    {
+        $out = [];
+        foreach ((array) $this->rc->config->get('seafile_sources', ['seafile']) as $id) {
+            if ($id === 'nextcloud' && $this->nc_url() === null) {
+                continue;
+            }
+            if (in_array($id, ['nextcloud', 'seafile'], true) && !in_array($id, $out, true)) {
+                $out[] = $id;
+            }
+        }
+
+        return $out;
+    }
+
+    private function source_label(string $id): string
+    {
+        $label = trim((string) $this->rc->config->get($id === 'nextcloud' ? 'seafile_nextcloud_label' : 'seafile_label', ''));
+
+        return $label !== '' ? $label : ($id === 'nextcloud' ? 'Nextcloud' : 'Seafile');
+    }
+
+    private function input_source(int $mode): string
+    {
+        $source = rcube_utils::get_input_string('source', $mode) ?: 'seafile';
+        if (!in_array($source, $this->sources(), true)) {
+            $this->json_error($this->gettext('error_source'), 400);
+        }
+
+        return $source;
+    }
+
     // ---------------------------------------------------------------------
-    // Settings → Preferences → Composing messages
+    // Settings → Preferences → Composing messages (Seafile account)
     // ---------------------------------------------------------------------
 
     public function preferences_list(array $args): array
     {
-        if (($args['section'] ?? '') !== 'compose') {
+        if (($args['section'] ?? '') !== 'compose' || !in_array('seafile', $this->sources(), true)) {
             return $args;
         }
 
@@ -135,7 +194,7 @@ class seafile_links extends rcube_plugin
 
         if ($options) {
             $args['blocks']['seafile_links'] = [
-                'name' => rcube::Q($this->gettext('pref_section')),
+                'name' => rcube::Q($this->gettext(['name' => 'pref_section', 'vars' => ['name' => $this->source_label('seafile')]])),
                 'options' => $options,
             ];
         }
@@ -145,7 +204,7 @@ class seafile_links extends rcube_plugin
 
     public function preferences_save(array $args): array
     {
-        if (($args['section'] ?? '') !== 'compose') {
+        if (($args['section'] ?? '') !== 'compose' || !in_array('seafile', $this->sources(), true)) {
             return $args;
         }
 
@@ -187,10 +246,13 @@ class seafile_links extends rcube_plugin
     // AJAX endpoints
     // ---------------------------------------------------------------------
 
-    /** POST: username, password [, url] → stores API token (password is never stored). */
+    /** Seafile login. POST: username, password [, url, otp] → stores API token (password is never stored). */
     public function action_auth(): void
     {
         $this->guard('POST');
+        if (!in_array('seafile', $this->sources(), true)) {
+            $this->json_error($this->gettext('error_source'), 400);
+        }
 
         $username = trim(rcube_utils::get_input_string('username', rcube_utils::INPUT_POST, true));
         $password = rcube_utils::get_input_string('password', rcube_utils::INPUT_POST, true);
@@ -215,7 +277,6 @@ class seafile_links extends rcube_plugin
         $res = $this->request('POST', $base . '/api2/auth-token/', [
             'form' => ['username' => $username, 'password' => $password],
             'headers' => $headers,
-            'auth' => false,
         ]);
         unset($password);
 
@@ -234,46 +295,478 @@ class seafile_links extends rcube_plugin
         $this->json(['ok' => true]);
     }
 
-    /** GET: [repo_id, path] → libraries or directory entries. */
+    /** GET: source [, repo_id, path] → libraries or directory entries. */
     public function action_browse(): void
     {
         $this->guard('GET');
-        [$base, ] = $this->require_config();
+        $source = $this->input_source(rcube_utils::INPUT_GET);
+        $path = $this->valid_path(rcube_utils::get_input_string('path', rcube_utils::INPUT_GET, true) ?: '/');
+
+        if ($source === 'nextcloud') {
+            $this->json(['ok' => true, 'type' => 'dir', 'path' => $path, 'items' => $this->nc_list($path)]);
+        }
 
         $repo_id = rcube_utils::get_input_string('repo_id', rcube_utils::INPUT_GET);
-
         if ($repo_id === '') {
-            $res = $this->api('GET', '/api2/repos/');
-            if (!is_array($res['data'])) {
-                $this->api_failed($res);
-            }
-
-            $repos = [];
-            foreach ($res['data'] as $repo) {
-                if (!is_array($repo) || empty($repo['id']) || isset($repos[$repo['id']])) {
-                    continue;
-                }
-                $repos[$repo['id']] = [
-                    'id' => (string) $repo['id'],
-                    'name' => (string) ($repo['name'] ?? $repo['id']),
-                    'size' => (int) ($repo['size'] ?? 0),
-                    'mtime' => (int) ($repo['mtime'] ?? 0),
-                    'encrypted' => !empty($repo['encrypted']),
-                    'writable' => ($repo['permission'] ?? 'r') === 'rw',
-                    'shared' => ($repo['type'] ?? 'repo') !== 'repo',
-                ];
-            }
-
-            $repos = array_values($repos);
-            usort($repos, static fn (array $a, array $b): int => strnatcasecmp($a['name'], $b['name']));
-
-            $this->json(['ok' => true, 'type' => 'repos', 'items' => $repos, 'server' => $base]);
+            $this->json(['ok' => true, 'type' => 'repos', 'items' => $this->sf_repos()]);
         }
 
         $repo_id = $this->valid_repo_id($repo_id);
-        $path = $this->valid_path(rcube_utils::get_input_string('path', rcube_utils::INPUT_GET, true) ?: '/');
+        $this->json(['ok' => true, 'type' => 'dir', 'repo_id' => $repo_id, 'path' => $path, 'items' => $this->sf_list($repo_id, $path)]);
+    }
 
-        $res = $this->api('GET', '/api2/repos/' . $repo_id . '/dir/', ['p' => $path]);
+    /** POST: source, [repo_id,] path [, expire_days, password] → share link. */
+    public function action_share(): void
+    {
+        $this->guard('POST');
+        $source = $this->input_source(rcube_utils::INPUT_POST);
+        $path = $this->valid_path(rcube_utils::get_input_string('path', rcube_utils::INPUT_POST, true));
+        $expire = (int) rcube_utils::get_input_string('expire_days', rcube_utils::INPUT_POST);
+        $password = rcube_utils::get_input_string('password', rcube_utils::INPUT_POST, true);
+
+        if ($expire < 0 || $expire > 3650) {
+            $this->json_error($this->gettext('error_expire'), 422);
+        }
+
+        if ($source === 'nextcloud') {
+            $this->json(['ok' => true] + $this->nc_share($path, $expire, $password));
+        }
+
+        $repo_id = $this->valid_repo_id(rcube_utils::get_input_string('repo_id', rcube_utils::INPUT_POST));
+        $this->json(['ok' => true] + $this->sf_share($repo_id, $path, $expire, $password));
+    }
+
+    /** POST: source, _id (compose id), [repo_id,] path → attaches the file to the draft. */
+    public function action_attach(): void
+    {
+        $this->guard('POST');
+        $source = $this->input_source(rcube_utils::INPUT_POST);
+
+        $compose_id = rcube_utils::get_input_string('_id', rcube_utils::INPUT_POST);
+        $session_key = 'compose_data_' . $compose_id;
+        if ($compose_id === '' || empty($_SESSION[$session_key])) {
+            $this->json_error($this->gettext('error_compose'), 400);
+        }
+
+        $path = $this->valid_path(rcube_utils::get_input_string('path', rcube_utils::INPUT_POST, true));
+        $name = $this->clean_filename($this->base_name($path));
+        if ($name === '' || $path === '/') {
+            $this->json_error($this->gettext('error_path'), 422);
+        }
+
+        $limit = $this->attachment_limit($compose_id);
+        if ($limit <= 0) {
+            $this->json_error($this->size_error($this->max_attachment_bytes()), 413);
+        }
+
+        if ($source === 'nextcloud') {
+            [$base, $user, $pass] = $this->nc_require();
+            $download = $this->nc_dav_url($base, $user, $path);
+            $auth = $user . ':' . $pass;
+        } else {
+            $repo_id = $this->valid_repo_id(rcube_utils::get_input_string('repo_id', rcube_utils::INPUT_POST));
+            $detail = $this->sf_api('GET', '/api2/repos/' . $repo_id . '/file/detail/', ['p' => $path]);
+            if (is_array($detail['data']) && isset($detail['data']['size']) && (int) $detail['data']['size'] > $limit) {
+                $this->json_error($this->size_error($limit), 413);
+            }
+
+            $res = $this->sf_api('GET', '/api2/repos/' . $repo_id . '/file/', ['p' => $path, 'reuse' => '1']);
+            $download = is_string($res['data']) ? $res['data'] : '';
+            if ($res['status'] !== 200 || !preg_match('#^https?://#i', $download)) {
+                $this->api_failed($res, 'error_download');
+            }
+            $auth = null;
+        }
+
+        $tmp = rcube_utils::temp_filename('attmnt');
+        $attachment = [];
+        $error = null;
+        $status = 200;
+
+        $result = $this->download_to_file($download, $tmp, $limit, $auth);
+        if ($result !== true) {
+            [$error, $status] = match ($result) {
+                'size' => [$this->size_error($limit), 413],
+                'auth' => [$this->gettext('error_nc_auth'), 401],
+                'notfound' => [$this->gettext('error_notfound'), 404],
+                default => [$this->gettext('error_download'), 502],
+            };
+        } else {
+            $attachment = [
+                'path' => $tmp,
+                'name' => $name,
+                'size' => (int) filesize($tmp),
+                'mimetype' => rcube_mime::file_content_type($tmp, $name),
+                'group' => $compose_id,
+            ];
+
+            if (!$this->store_attachment($attachment, $session_key)) {
+                [$error, $status] = [$this->gettext('error_attach'), 500];
+            }
+        }
+
+        // json() exits, so clean up first; the storage backend may keep our file
+        // (filesystem_attachments) or copy it elsewhere (database_attachments)
+        if (is_file($tmp) && ($error !== null || ($attachment['path'] ?? null) !== $tmp)) {
+            @unlink($tmp);
+        }
+
+        if ($error !== null) {
+            if ($status === 401) {
+                $this->json(['ok' => false, 'auth_required' => true, 'error' => $error], 401);
+            }
+            $this->json_error($error, $status);
+        }
+
+        $this->json([
+            'ok' => true,
+            'id' => 'rcmfile' . $attachment['id'],
+            'attachment' => [
+                'html' => $this->attachment_html($attachment, $session_key),
+                'name' => $attachment['name'],
+                'mimetype' => $attachment['mimetype'],
+                'classname' => rcube_utils::file2class($attachment['mimetype'], $attachment['name']),
+                'complete' => true,
+            ],
+        ]);
+    }
+
+    /** POST multipart: source, [repo_id,] path, file → uploads to the cloud folder. */
+    public function action_upload(): void
+    {
+        $this->guard('POST');
+        $source = $this->input_source(rcube_utils::INPUT_POST);
+        $path = $this->valid_path(rcube_utils::get_input_string('path', rcube_utils::INPUT_POST, true) ?: '/');
+
+        $file = $_FILES['file'] ?? null;
+        if (!is_array($file) || is_array($file['tmp_name'] ?? null) || ($file['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK
+            || !is_uploaded_file((string) $file['tmp_name'])
+        ) {
+            $code = is_array($file) ? (int) ($file['error'] ?? 0) : 0;
+            $msg = in_array($code, [UPLOAD_ERR_INI_SIZE, UPLOAD_ERR_FORM_SIZE], true)
+                ? $this->rc->gettext(['name' => 'filesizeerror', 'vars' => ['size' => $this->show_bytes(rcube_utils::max_upload_size())]])
+                : $this->rc->gettext('fileuploaderror');
+            $this->json_error($msg, 400);
+        }
+
+        $name = $this->clean_filename((string) $file['name']);
+        if ($name === '') {
+            $this->json_error($this->gettext('error_path'), 422);
+        }
+
+        if ($source === 'nextcloud') {
+            $this->json(['ok' => true, 'name' => $this->nc_upload($path, $name, (string) $file['tmp_name'])]);
+        }
+
+        $repo_id = $this->valid_repo_id(rcube_utils::get_input_string('repo_id', rcube_utils::INPUT_POST));
+        $this->json(['ok' => true, 'name' => $this->sf_upload($repo_id, $path, $name, (string) $file['tmp_name'])]);
+    }
+
+    /** POST: starts Nextcloud Login Flow v2, returns the login page URL. */
+    public function action_nc_connect(): void
+    {
+        $this->guard('POST');
+        $base = $this->nc_url();
+        if ($base === null || !in_array('nextcloud', $this->sources(), true)) {
+            $this->json_error($this->gettext('error_source'), 400);
+        }
+
+        $res = $this->request('POST', $base . '/index.php/login/v2', ['headers' => ['User-Agent: ' . $this->nc_app_name()]]);
+        $data = is_array($res['data']) ? $res['data'] : [];
+        $login = (string) ($data['login'] ?? '');
+        $endpoint = (string) ($data['poll']['endpoint'] ?? '');
+        $token = (string) ($data['poll']['token'] ?? '');
+
+        if ($res['status'] !== 200 || !preg_match('#^https://#i', $login) || $token === ''
+            || !str_starts_with($endpoint, $base . '/')
+        ) {
+            $this->json_error($this->gettext('error_nc_connect'), 502);
+        }
+
+        $_SESSION['seafile_links_flow'] = ['endpoint' => $endpoint, 'token' => $token, 'until' => time() + self::FLOW_TTL];
+
+        $this->json(['ok' => true, 'url' => $login]);
+    }
+
+    /** POST: polls Login Flow v2. status: wait | done | expired. */
+    public function action_nc_poll(): void
+    {
+        $this->guard('POST');
+        $flow = $_SESSION['seafile_links_flow'] ?? null;
+        $base = $this->nc_url();
+
+        if (!is_array($flow) || $base === null || $flow['until'] < time() || !str_starts_with((string) $flow['endpoint'], $base . '/')) {
+            unset($_SESSION['seafile_links_flow']);
+            $this->json(['ok' => true, 'status' => 'expired']);
+        }
+
+        $res = $this->request('POST', $flow['endpoint'], ['form' => ['token' => $flow['token']]]);
+        $data = is_array($res['data']) ? $res['data'] : [];
+
+        if ($res['status'] === 200 && !empty($data['loginName']) && !empty($data['appPassword'])) {
+            $this->nc_save_login((string) $data['loginName'], (string) $data['appPassword'], (string) ($data['server'] ?? $base));
+            unset($_SESSION['seafile_links_flow']);
+            $this->json(['ok' => true, 'status' => 'done']);
+        }
+
+        if ($res['status'] === 404) {
+            $this->json(['ok' => true, 'status' => 'wait']);
+        }
+
+        $this->json_error($this->gettext('error_nc_connect'), 502);
+    }
+
+    // ---------------------------------------------------------------------
+    // Nextcloud
+    // ---------------------------------------------------------------------
+
+    private function nc_url(): ?string
+    {
+        $url = trim((string) $this->rc->config->get('seafile_nextcloud_url', ''));
+
+        return $url !== '' ? $this->normalize_url($url, false) : null;
+    }
+
+    private function nc_app_name(): string
+    {
+        $name = trim((string) $this->rc->config->get('seafile_nextcloud_app_name', ''));
+
+        return $name !== '' ? $name : 'Roundcube (' . ($_SERVER['HTTP_HOST'] ?? 'webmail') . ')';
+    }
+
+    /**
+     * Login from the shared preference (nextcloud_attachments / feer_cloud_save format:
+     * ['loginName' => …, 'appPassword' => …]) or from this plugin's encrypted preference.
+     *
+     * @return array{0:string, 1:string, 2:string}|null [base, user, app password]
+     */
+    private function nc_creds(): ?array
+    {
+        $base = $this->nc_url();
+        if ($base === null) {
+            return null;
+        }
+
+        $pref = trim((string) $this->rc->config->get('seafile_nextcloud_login_pref', 'nextcloud_login'));
+        if ($pref !== '') {
+            $login = (array) ($this->rc->user->get_prefs()[$pref] ?? []);
+        } else {
+            $raw = (string) $this->rc->config->get(self::PREF_NC_OWN, '');
+            $login = $raw !== '' ? (array) json_decode((string) $this->rc->decrypt($raw), true) : [];
+        }
+
+        $user = (string) ($login['loginName'] ?? '');
+        $pass = (string) ($login['appPassword'] ?? '');
+
+        return $user !== '' && $pass !== '' ? [$base, $user, $pass] : null;
+    }
+
+    private function nc_save_login(string $user, string $pass, string $server): void
+    {
+        $pref = trim((string) $this->rc->config->get('seafile_nextcloud_login_pref', 'nextcloud_login'));
+        $login = ['server' => $server, 'loginName' => $user, 'appPassword' => $pass];
+
+        if ($pref !== '') {
+            $this->rc->user->save_prefs([$pref => $login]);
+            // nextcloud_attachments caches the connection state in the session
+            unset($_SESSION['plugins']['nextcloud_attachments']);
+        } else {
+            $this->rc->user->save_prefs([self::PREF_NC_OWN => $this->rc->encrypt(json_encode($login))]);
+        }
+    }
+
+    /** @return array{0:string, 1:string, 2:string} */
+    private function nc_require(): array
+    {
+        $creds = $this->nc_creds();
+        if ($creds === null) {
+            $this->json(['ok' => false, 'auth_required' => true, 'error' => $this->gettext('error_nc_not_connected')], 401);
+        }
+
+        return $creds;
+    }
+
+    private function nc_dav_url(string $base, string $user, string $path): string
+    {
+        return $base . '/remote.php/dav/files/' . rawurlencode($user) . $this->enc_path($path);
+    }
+
+    /** @return array{status:int, data:mixed, headers:array<string,string>, error:string, body:string} */
+    private function nc_request(string $method, string $url, array $opts = []): array
+    {
+        [, $user, $pass] = $this->nc_require();
+        $res = $this->request($method, $url, $opts + ['userpwd' => $user . ':' . $pass]);
+
+        if ($res['status'] === 401) {
+            $this->json(['ok' => false, 'auth_required' => true, 'error' => $this->gettext('error_nc_auth')], 401);
+        }
+
+        return $res;
+    }
+
+    /** @return list<array{type:string, name:string, size:int, mtime:int}> */
+    private function nc_list(string $path): array
+    {
+        [$base, $user] = $this->nc_require();
+        $url = $this->nc_dav_url($base, $user, $path) . ($path === '/' ? '' : '/');
+        $body = '<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/>'
+            . '<d:getcontentlength/><d:getlastmodified/></d:prop></d:propfind>';
+
+        $res = $this->nc_request('PROPFIND', $url, [
+            'body' => $body,
+            'headers' => ['Depth: 1', 'Content-Type: application/xml; charset=utf-8'],
+        ]);
+
+        if ($res['status'] === 404) {
+            $this->json_error($this->gettext('error_notfound'), 404);
+        }
+        if ($res['status'] !== 207) {
+            $this->api_failed($res);
+        }
+
+        $doc = new DOMDocument();
+        if (!@$doc->loadXML($res['body'], LIBXML_NONET)) {
+            $this->api_failed($res);
+        }
+
+        $xp = new DOMXPath($doc);
+        $xp->registerNamespace('d', 'DAV:');
+        $self = rtrim(rawurldecode((string) parse_url($url, PHP_URL_PATH)), '/');
+        $items = [];
+
+        foreach ($xp->query('//d:response') as $response) {
+            $href = (string) $xp->evaluate('string(d:href)', $response);
+            $href = rtrim(rawurldecode((string) (parse_url($href, PHP_URL_PATH) ?? $href)), '/');
+            if ($href === '' || $href === $self) {
+                continue;
+            }
+
+            $is_dir = $xp->query('.//d:resourcetype/d:collection', $response)->length > 0;
+            $items[] = [
+                'type' => $is_dir ? 'dir' : 'file',
+                'name' => $this->base_name($href),
+                'size' => (int) $xp->evaluate('string(.//d:getcontentlength)', $response),
+                'mtime' => strtotime((string) $xp->evaluate('string(.//d:getlastmodified)', $response)) ?: 0,
+            ];
+        }
+
+        return $this->sort_items($items);
+    }
+
+    /** @return array<string, mixed> */
+    private function nc_share(string $path, int $expire, string $password): array
+    {
+        if ($path === '/') {
+            $this->json_error($this->gettext('error_path'), 422);
+        }
+
+        [$base] = $this->nc_require();
+        $form = ['path' => $path, 'shareType' => '3', 'permissions' => '1'];
+        if ($password !== '') {
+            $form['password'] = $password;
+        }
+        if ($expire > 0) {
+            $form['expireDate'] = (new DateTimeImmutable('today'))->modify('+' . $expire . ' days')->format('Y-m-d');
+        }
+
+        $res = $this->nc_request('POST', $base . '/ocs/v2.php/apps/files_sharing/api/v1/shares?format=json', [
+            'form' => $form,
+            'headers' => ['OCS-APIRequest: true'],
+        ]);
+
+        $ocs = is_array($res['data']) ? (array) ($res['data']['ocs'] ?? []) : [];
+        $url = (string) ($ocs['data']['url'] ?? '');
+
+        if ($res['status'] !== 200 || !preg_match('#^https?://#i', $url)) {
+            $message = trim((string) ($ocs['meta']['message'] ?? ''));
+            if ($res['status'] === 404) {
+                $this->json_error($this->gettext('error_notfound'), 404);
+            }
+            $this->json_error($this->gettext('error_share') . ($message !== '' ? ' (' . $message . ')' : ''), 422);
+        }
+
+        $expiration = (string) ($ocs['data']['expiration'] ?? '');
+
+        return [
+            'url' => $url,
+            'name' => $this->base_name($path),
+            'existing' => false,
+            'password' => $password !== '',
+            'expire_date' => $expiration !== '' ? substr($expiration, 0, 10) : null,
+        ];
+    }
+
+    private function nc_upload(string $path, string $name, string $tmp): string
+    {
+        [$base, $user] = $this->nc_require();
+
+        // do not overwrite: "name.ext" → "name (2).ext" …
+        $dot = strrpos($name, '.');
+        [$stem, $ext] = $dot > 0 ? [substr($name, 0, $dot), substr($name, $dot)] : [$name, ''];
+        $target = $name;
+        for ($i = 2; ; $i++) {
+            $head = $this->nc_request('PROPFIND', $this->nc_dav_url($base, $user, $this->join_path($path, $target)), [
+                'headers' => ['Depth: 0'],
+            ]);
+            if ($head['status'] === 404) {
+                break;
+            }
+            if ($i > 50 || $head['status'] !== 207) {
+                $this->api_failed($head, 'error_upload');
+            }
+            $target = $stem . ' (' . $i . ')' . $ext;
+        }
+
+        $res = $this->nc_request('PUT', $this->nc_dav_url($base, $user, $this->join_path($path, $target)), [
+            'infile' => $tmp,
+            'timeout' => max(60, (int) $this->rc->config->get('seafile_timeout', 30)) * 4,
+        ]);
+
+        if (!in_array($res['status'], [200, 201, 204], true)) {
+            $this->api_failed($res, 'error_upload');
+        }
+
+        return $target;
+    }
+
+    // ---------------------------------------------------------------------
+    // Seafile
+    // ---------------------------------------------------------------------
+
+    /** @return list<array<string, mixed>> */
+    private function sf_repos(): array
+    {
+        $res = $this->sf_api('GET', '/api2/repos/');
+        if (!is_array($res['data'])) {
+            $this->api_failed($res);
+        }
+
+        $repos = [];
+        foreach ($res['data'] as $repo) {
+            if (!is_array($repo) || empty($repo['id']) || isset($repos[$repo['id']])) {
+                continue;
+            }
+            $repos[$repo['id']] = [
+                'id' => (string) $repo['id'],
+                'name' => (string) ($repo['name'] ?? $repo['id']),
+                'size' => (int) ($repo['size'] ?? 0),
+                'mtime' => (int) ($repo['mtime'] ?? 0),
+                'encrypted' => !empty($repo['encrypted']),
+                'writable' => ($repo['permission'] ?? 'r') === 'rw',
+                'shared' => ($repo['type'] ?? 'repo') !== 'repo',
+            ];
+        }
+
+        $repos = array_values($repos);
+        usort($repos, static fn (array $a, array $b): int => strnatcasecmp($a['name'], $b['name']));
+
+        return $repos;
+    }
+
+    /** @return list<array{type:string, name:string, size:int, mtime:int}> */
+    private function sf_list(string $repo_id, string $path): array
+    {
+        $res = $this->sf_api('GET', '/api2/repos/' . $repo_id . '/dir/', ['p' => $path]);
         if (!is_array($res['data']) || !array_is_list($res['data'])) {
             $this->api_failed($res);
         }
@@ -291,27 +784,12 @@ class seafile_links extends rcube_plugin
             ];
         }
 
-        usort($items, static fn (array $a, array $b): int => [$a['type'] !== 'dir', mb_strtolower($a['name'])]
-            <=> [$b['type'] !== 'dir', mb_strtolower($b['name'])]);
-
-        $this->json(['ok' => true, 'type' => 'dir', 'repo_id' => $repo_id, 'path' => $path, 'items' => $items]);
+        return $this->sort_items($items);
     }
 
-    /** POST: repo_id, path [, expire_days, password] → share link. */
-    public function action_share(): void
+    /** @return array<string, mixed> */
+    private function sf_share(string $repo_id, string $path, int $expire, string $password): array
     {
-        $this->guard('POST');
-        $this->require_config();
-
-        $repo_id = $this->valid_repo_id(rcube_utils::get_input_string('repo_id', rcube_utils::INPUT_POST));
-        $path = $this->valid_path(rcube_utils::get_input_string('path', rcube_utils::INPUT_POST, true));
-        $expire = (int) rcube_utils::get_input_string('expire_days', rcube_utils::INPUT_POST);
-        $password = rcube_utils::get_input_string('password', rcube_utils::INPUT_POST, true);
-
-        if ($expire < 0 || $expire > 3650) {
-            $this->json_error($this->gettext('error_expire'), 422);
-        }
-
         $form = ['repo_id' => $repo_id, 'path' => $path];
         if ($expire > 0) {
             $form['expire_days'] = (string) $expire;
@@ -320,12 +798,12 @@ class seafile_links extends rcube_plugin
             $form['password'] = $password;
         }
 
-        $res = $this->api('POST', '/api/v2.1/share-links/', [], $form);
+        $res = $this->sf_api('POST', '/api/v2.1/share-links/', [], $form);
         $existing = false;
 
         if (in_array($res['status'], [400, 409], true)) {
             $detail = is_array($res['data']) ? (string) ($res['data']['error_msg'] ?? '') : '';
-            $lookup = $this->api('GET', '/api/v2.1/share-links/', ['repo_id' => $repo_id, 'path' => $path]);
+            $lookup = $this->sf_api('GET', '/api/v2.1/share-links/', ['repo_id' => $repo_id, 'path' => $path]);
             $found = null;
 
             if (is_array($lookup['data'])) {
@@ -348,126 +826,22 @@ class seafile_links extends rcube_plugin
         }
 
         $link = is_array($res['data']) ? (string) ($res['data']['link'] ?? '') : '';
-        if ($res['status'] !== 200 && $res['status'] !== 201 || !preg_match('#^https?://#i', $link)) {
+        if (!in_array($res['status'], [200, 201], true) || !preg_match('#^https?://#i', $link)) {
             $this->api_failed($res, 'error_share');
         }
 
-        $this->json([
-            'ok' => true,
+        return [
             'url' => $link,
-            'name' => (string) ($res['data']['obj_name'] ?? basename($path)),
+            'name' => (string) ($res['data']['obj_name'] ?? $this->base_name($path)),
             'existing' => $existing,
             'password' => $existing ? !empty($res['data']['is_password_protected'] ?? $res['data']['password'] ?? false) : $password !== '',
             'expire_date' => $res['data']['expire_date'] ?? null,
-        ]);
+        ];
     }
 
-    /** POST: _id (compose id), repo_id, path → attaches the file to the draft. */
-    public function action_attach(): void
+    private function sf_upload(string $repo_id, string $path, string $name, string $tmp): string
     {
-        $this->guard('POST');
-        $this->require_config();
-
-        $compose_id = rcube_utils::get_input_string('_id', rcube_utils::INPUT_POST);
-        $session_key = 'compose_data_' . $compose_id;
-        if ($compose_id === '' || empty($_SESSION[$session_key])) {
-            $this->json_error($this->gettext('error_compose'), 400);
-        }
-
-        $repo_id = $this->valid_repo_id(rcube_utils::get_input_string('repo_id', rcube_utils::INPUT_POST));
-        $path = $this->valid_path(rcube_utils::get_input_string('path', rcube_utils::INPUT_POST, true));
-        $name = $this->clean_filename(basename($path));
-        if ($name === '' || $path === '/') {
-            $this->json_error($this->gettext('error_path'), 422);
-        }
-
-        $limit = $this->attachment_limit($compose_id);
-        if ($limit <= 0) {
-            $this->json_error($this->size_error($this->max_attachment_bytes()), 413);
-        }
-
-        $detail = $this->api('GET', '/api2/repos/' . $repo_id . '/file/detail/', ['p' => $path]);
-        if (is_array($detail['data']) && isset($detail['data']['size']) && (int) $detail['data']['size'] > $limit) {
-            $this->json_error($this->size_error($limit), 413);
-        }
-
-        $res = $this->api('GET', '/api2/repos/' . $repo_id . '/file/', ['p' => $path, 'reuse' => '1']);
-        $download = is_string($res['data']) ? $res['data'] : '';
-        if ($res['status'] !== 200 || !preg_match('#^https?://#i', $download)) {
-            $this->api_failed($res, 'error_download');
-        }
-
-        $tmp = rcube_utils::temp_filename('attmnt');
-        $attachment = [];
-        $error = null;
-        $status = 200;
-
-        $result = $this->download_to_file($download, $tmp, $limit);
-        if ($result !== true) {
-            [$error, $status] = $result === 'size' ? [$this->size_error($limit), 413] : [$this->gettext('error_download'), 502];
-        } else {
-            $attachment = [
-                'path' => $tmp,
-                'name' => $name,
-                'size' => (int) filesize($tmp),
-                'mimetype' => rcube_mime::file_content_type($tmp, $name),
-                'group' => $compose_id,
-            ];
-
-            if (!$this->store_attachment($attachment, $session_key)) {
-                [$error, $status] = [$this->gettext('error_attach'), 500];
-            }
-        }
-
-        // json() exits, so clean up first; the storage backend may keep our file
-        // (filesystem_attachments) or copy it elsewhere (database_attachments)
-        if (is_file($tmp) && ($error !== null || ($attachment['path'] ?? null) !== $tmp)) {
-            @unlink($tmp);
-        }
-
-        if ($error !== null) {
-            $this->json_error($error, $status);
-        }
-
-        $this->json([
-            'ok' => true,
-            'id' => 'rcmfile' . $attachment['id'],
-            'attachment' => [
-                'html' => $this->attachment_html($attachment, $session_key),
-                'name' => $attachment['name'],
-                'mimetype' => $attachment['mimetype'],
-                'classname' => rcube_utils::file2class($attachment['mimetype'], $attachment['name']),
-                'complete' => true,
-            ],
-        ]);
-    }
-
-    /** POST multipart: repo_id, path, file → uploads to Seafile. */
-    public function action_upload(): void
-    {
-        $this->guard('POST');
-        $this->require_config();
-
-        $repo_id = $this->valid_repo_id(rcube_utils::get_input_string('repo_id', rcube_utils::INPUT_POST));
-        $path = $this->valid_path(rcube_utils::get_input_string('path', rcube_utils::INPUT_POST, true) ?: '/');
-
-        $file = $_FILES['file'] ?? null;
-        if (!is_array($file) || is_array($file['tmp_name'] ?? null) || ($file['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK
-            || !is_uploaded_file((string) $file['tmp_name'])
-        ) {
-            $code = is_array($file) ? (int) ($file['error'] ?? 0) : 0;
-            $msg = in_array($code, [UPLOAD_ERR_INI_SIZE, UPLOAD_ERR_FORM_SIZE], true)
-                ? $this->rc->gettext(['name' => 'filesizeerror', 'vars' => ['size' => $this->show_bytes(rcube_utils::max_upload_size())]])
-                : $this->rc->gettext('fileuploaderror');
-            $this->json_error($msg, 400);
-        }
-
-        $name = $this->clean_filename((string) $file['name']);
-        if ($name === '') {
-            $this->json_error($this->gettext('error_path'), 422);
-        }
-
-        $res = $this->api('GET', '/api2/repos/' . $repo_id . '/upload-link/', ['p' => $path]);
+        $res = $this->sf_api('GET', '/api2/repos/' . $repo_id . '/upload-link/', ['p' => $path]);
         $upload = is_string($res['data']) ? $res['data'] : '';
         if ($res['status'] !== 200 || !preg_match('#^https?://#i', $upload)) {
             $this->api_failed($res, 'error_upload');
@@ -476,7 +850,7 @@ class seafile_links extends rcube_plugin
         $sep = str_contains($upload, '?') ? '&' : '?';
         $up = $this->request('POST', $upload . $sep . 'ret-json=1', [
             'multipart' => [
-                'file' => new CURLFile((string) $file['tmp_name'], 'application/octet-stream', $name),
+                'file' => new CURLFile($tmp, 'application/octet-stream', $name),
                 'parent_dir' => $path,
                 'replace' => '0',
             ],
@@ -487,8 +861,72 @@ class seafile_links extends rcube_plugin
             $this->api_failed($up, 'error_upload');
         }
 
-        $stored = is_array($up['data']) && isset($up['data'][0]['name']) ? (string) $up['data'][0]['name'] : $name;
-        $this->json(['ok' => true, 'name' => $stored]);
+        return is_array($up['data']) && isset($up['data'][0]['name']) ? (string) $up['data'][0]['name'] : $name;
+    }
+
+    /**
+     * @param array<string, string> $query
+     * @param array<string, string>|null $form
+     * @return array{status:int, data:mixed, headers:array<string,string>, error:string, body:string}
+     */
+    private function sf_api(string $method, string $path, array $query = [], ?array $form = null): array
+    {
+        [$base, $token] = $this->sf_require();
+        $url = $base . $path . ($query ? '?' . http_build_query($query, '', '&', PHP_QUERY_RFC3986) : '');
+
+        $res = $this->request($method, $url, ['form' => $form, 'token' => $token]);
+
+        if ($res['status'] === 401 || $res['status'] === 403 && $path === '/api2/repos/') {
+            // token revoked or invalid: forget it so the dialog offers to log in again
+            $this->rc->user->save_prefs([self::PREF_TOKEN => '']);
+            $this->json(['ok' => false, 'auth_required' => true, 'error' => $this->gettext('error_token')], 401);
+        }
+
+        return $res;
+    }
+
+    /** @return array{0:string, 1:string} */
+    private function sf_require(): array
+    {
+        $url = $this->get_url();
+        $token = $this->get_token();
+
+        if ($url === null || $token === null) {
+            $this->json(['ok' => false, 'auth_required' => true, 'need_url' => $url === null,
+                'error' => $this->gettext('error_not_configured')], 401);
+        }
+
+        return [$url, $token];
+    }
+
+    private function global_url(): ?string
+    {
+        $url = trim((string) $this->rc->config->get('seafile_url', ''));
+
+        return $url !== '' ? $this->normalize_url($url, false) : null;
+    }
+
+    private function get_url(): ?string
+    {
+        if (($global = $this->global_url()) !== null) {
+            return $global;
+        }
+
+        $url = trim((string) $this->rc->config->get(self::PREF_URL, ''));
+
+        return $url !== '' ? $this->normalize_url($url) : null;
+    }
+
+    private function get_token(): ?string
+    {
+        $stored = (string) $this->rc->config->get(self::PREF_TOKEN, '');
+        if ($stored === '') {
+            return null;
+        }
+
+        $token = $this->rc->decrypt($stored);
+
+        return is_string($token) && $token !== '' ? $token : null;
     }
 
     // ---------------------------------------------------------------------
@@ -577,34 +1015,13 @@ class seafile_links extends rcube_plugin
     }
 
     // ---------------------------------------------------------------------
-    // Seafile HTTP
+    // HTTP
     // ---------------------------------------------------------------------
 
     /**
-     * @param array<string, string> $query
-     * @param array<string, string>|null $form
-     * @return array{status:int, data:mixed, headers:array<string,string>, error:string}
-     */
-    private function api(string $method, string $path, array $query = [], ?array $form = null): array
-    {
-        [$base, $token] = $this->require_config();
-        $url = $base . $path . ($query ? '?' . http_build_query($query, '', '&', PHP_QUERY_RFC3986) : '');
-
-        $res = $this->request($method, $url, ['form' => $form, 'token' => $token]);
-
-        if ($res['status'] === 401 || $res['status'] === 403 && $path === '/api2/repos/') {
-            // token revoked or invalid: forget it so the dialog offers to log in again
-            $this->rc->user->save_prefs([self::PREF_TOKEN => '']);
-            $this->json(['ok' => false, 'auth_required' => true, 'error' => $this->gettext('error_token')], 401);
-        }
-
-        return $res;
-    }
-
-    /**
-     * @param array{form?:array<string,string>|null, multipart?:array<string,mixed>, headers?:list<string>,
-     *              token?:string|null, auth?:bool, timeout?:int} $opts
-     * @return array{status:int, data:mixed, headers:array<string,string>, error:string}
+     * @param array{form?:array<string,string>|null, multipart?:array<string,mixed>, body?:string, infile?:string,
+     *              headers?:list<string>, token?:string|null, userpwd?:string, timeout?:int} $opts
+     * @return array{status:int, data:mixed, headers:array<string,string>, error:string, body:string}
      */
     private function request(string $method, string $url, array $opts = []): array
     {
@@ -614,6 +1031,7 @@ class seafile_links extends rcube_plugin
         }
 
         $response_headers = [];
+        $fp = null;
         $ch = curl_init($url);
         curl_setopt_array($ch, $this->curl_defaults($opts['timeout'] ?? null) + [
             CURLOPT_CUSTOMREQUEST => $method,
@@ -628,8 +1046,22 @@ class seafile_links extends rcube_plugin
             },
         ]);
 
-        if (isset($opts['multipart'])) {
+        if (!empty($opts['userpwd'])) {
+            curl_setopt($ch, CURLOPT_USERPWD, $opts['userpwd']);
+            curl_setopt($ch, CURLOPT_HTTPAUTH, CURLAUTH_BASIC);
+        }
+
+        if (isset($opts['infile'])) {
+            $fp = fopen($opts['infile'], 'rb');
+            curl_setopt_array($ch, [
+                CURLOPT_UPLOAD => true,
+                CURLOPT_INFILE => $fp,
+                CURLOPT_INFILESIZE => (int) filesize($opts['infile']),
+            ]);
+        } elseif (isset($opts['multipart'])) {
             curl_setopt($ch, CURLOPT_POSTFIELDS, $opts['multipart']);
+        } elseif (isset($opts['body'])) {
+            curl_setopt($ch, CURLOPT_POSTFIELDS, $opts['body']);
         } elseif (!empty($opts['form'])) {
             curl_setopt($ch, CURLOPT_POSTFIELDS, http_build_query($opts['form'], '', '&'));
         }
@@ -637,11 +1069,14 @@ class seafile_links extends rcube_plugin
         $body = curl_exec($ch);
         $status = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
         $error = $body === false ? curl_error($ch) : '';
+        if ($fp) {
+            fclose($fp);
+        }
 
         if ($body === false) {
             rcube::raise_error(['code' => 600, 'file' => __FILE__, 'line' => __LINE__,
                 'message' => 'seafile_links: cURL error: ' . $error . ' (' . $this->redact($url) . ')'], true, false);
-            return ['status' => 0, 'data' => null, 'headers' => [], 'error' => $error];
+            return ['status' => 0, 'data' => null, 'headers' => [], 'error' => $error, 'body' => ''];
         }
 
         $data = json_decode((string) $body, true);
@@ -651,11 +1086,12 @@ class seafile_links extends rcube_plugin
             'data' => json_last_error() === JSON_ERROR_NONE ? $data : null,
             'headers' => $response_headers,
             'error' => '',
+            'body' => (string) $body,
         ];
     }
 
-    /** Streams a file to disk. @return true|'size'|'error' */
-    private function download_to_file(string $url, string $target, int $limit): bool|string
+    /** Streams a file to disk. @return true|'size'|'auth'|'notfound'|'error' */
+    private function download_to_file(string $url, string $target, int $limit, ?string $userpwd = null): bool|string
     {
         $fp = fopen($target, 'wb');
         if ($fp === false) {
@@ -675,6 +1111,10 @@ class seafile_links extends rcube_plugin
                 return (int) fwrite($fp, $chunk);
             },
         ]);
+        if ($userpwd !== null) {
+            curl_setopt($ch, CURLOPT_USERPWD, $userpwd);
+            curl_setopt($ch, CURLOPT_HTTPAUTH, CURLAUTH_BASIC);
+        }
 
         $ok = curl_exec($ch);
         $status = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
@@ -683,6 +1123,12 @@ class seafile_links extends rcube_plugin
 
         if ($too_big) {
             return 'size';
+        }
+        if ($status === 401) {
+            return 'auth';
+        }
+        if ($status === 404) {
+            return 'notfound';
         }
         if ($ok === false || $status !== 200) {
             rcube::raise_error(['code' => 600, 'file' => __FILE__, 'line' => __LINE__,
@@ -705,57 +1151,13 @@ class seafile_links extends rcube_plugin
             CURLOPT_SSL_VERIFYPEER => $verify,
             CURLOPT_SSL_VERIFYHOST => $verify ? 2 : 0,
             CURLOPT_PROTOCOLS => CURLPROTO_HTTP | CURLPROTO_HTTPS,
-            CURLOPT_USERAGENT => 'Roundcube-seafile_links/1.0',
+            CURLOPT_USERAGENT => 'Roundcube-seafile_links/1.1',
         ];
     }
 
     // ---------------------------------------------------------------------
-    // Config and validation helpers
+    // Validation helpers
     // ---------------------------------------------------------------------
-
-    private function global_url(): ?string
-    {
-        $url = trim((string) $this->rc->config->get('seafile_url', ''));
-
-        return $url !== '' ? $this->normalize_url($url, false) : null;
-    }
-
-    private function get_url(): ?string
-    {
-        if (($global = $this->global_url()) !== null) {
-            return $global;
-        }
-
-        $url = trim((string) $this->rc->config->get(self::PREF_URL, ''));
-
-        return $url !== '' ? $this->normalize_url($url) : null;
-    }
-
-    private function get_token(): ?string
-    {
-        $stored = (string) $this->rc->config->get(self::PREF_TOKEN, '');
-        if ($stored === '') {
-            return null;
-        }
-
-        $token = $this->rc->decrypt($stored);
-
-        return is_string($token) && $token !== '' ? $token : null;
-    }
-
-    /** @return array{0:string, 1:string} */
-    private function require_config(): array
-    {
-        $url = $this->get_url();
-        $token = $this->get_token();
-
-        if ($url === null || $token === null) {
-            $this->json(['ok' => false, 'auth_required' => true, 'need_url' => $url === null,
-                'error' => $this->gettext('error_not_configured')], 401);
-        }
-
-        return [$url, $token];
-    }
 
     private function normalize_url(string $url, bool $check_hosts = true): ?string
     {
@@ -800,9 +1202,36 @@ class seafile_links extends rcube_plugin
         return $path === '/' ? '/' : rtrim($path, '/');
     }
 
+    private function join_path(string $dir, string $name): string
+    {
+        return ($dir === '/' ? '' : $dir) . '/' . $name;
+    }
+
+    /** Unicode-safe basename() (the built-in one depends on the locale). */
+    private function base_name(string $path): string
+    {
+        $pos = strrpos($path, '/');
+
+        return $pos === false ? $path : substr($path, $pos + 1);
+    }
+
+    private function enc_path(string $path): string
+    {
+        return implode('/', array_map('rawurlencode', explode('/', $path)));
+    }
+
+    /** @param list<array{type:string, name:string, size:int, mtime:int}> $items */
+    private function sort_items(array $items): array
+    {
+        usort($items, static fn (array $a, array $b): int => [$a['type'] !== 'dir', mb_strtolower($a['name'])]
+            <=> [$b['type'] !== 'dir', mb_strtolower($b['name'])]);
+
+        return $items;
+    }
+
     private function clean_filename(string $name): string
     {
-        $name = basename(str_replace('\\', '/', $name));
+        $name = $this->base_name(str_replace('\\', '/', $name));
         $name = preg_replace('/[\x00-\x1F\x7F]/u', '', $name) ?? '';
 
         return trim($name, " .") === '' ? '' : mb_substr($name, 0, 255);
@@ -859,11 +1288,11 @@ class seafile_links extends rcube_plugin
             $this->json_error($this->gettext('error_connect'), 502);
         }
 
-        $detail = is_array($res['data']) ? (string) ($res['data']['error_msg'] ?? $res['data']['detail'] ?? '') : '';
         if ($res['status'] === 404) {
             $this->json_error($this->gettext('error_notfound'), 404);
         }
 
+        $detail = is_array($res['data']) ? (string) ($res['data']['error_msg'] ?? $res['data']['detail'] ?? '') : '';
         $this->json_error($this->gettext($label) . ($detail !== '' ? ' (' . $detail . ')' : ''), 502);
     }
 
