@@ -34,6 +34,7 @@ class seafile_links extends rcube_plugin
 
         $this->register_action('plugin.seafile_auth', [$this, 'action_auth']);
         $this->register_action('plugin.seafile_browse', [$this, 'action_browse']);
+        $this->register_action('plugin.seafile_logout', [$this, 'action_logout']);
         $this->register_action('plugin.seafile_share', [$this, 'action_share']);
         $this->register_action('plugin.seafile_attach', [$this, 'action_attach']);
         $this->register_action('plugin.seafile_upload', [$this, 'action_upload']);
@@ -291,6 +292,7 @@ class seafile_links extends rcube_plugin
 
         $prefs[self::PREF_TOKEN] = $this->rc->encrypt($token);
         $this->rc->user->save_prefs($prefs);
+        unset($_SESSION['seafile_account']);
 
         $this->json(['ok' => true]);
     }
@@ -308,11 +310,20 @@ class seafile_links extends rcube_plugin
 
         $repo_id = rcube_utils::get_input_string('repo_id', rcube_utils::INPUT_GET);
         if ($repo_id === '') {
-            $this->json(['ok' => true, 'type' => 'repos', 'items' => $this->sf_repos()]);
+            $this->json(['ok' => true, 'type' => 'repos', 'items' => $this->sf_repos(), 'account' => $this->sf_account()]);
         }
 
         $repo_id = $this->valid_repo_id($repo_id);
         $this->json(['ok' => true, 'type' => 'dir', 'repo_id' => $repo_id, 'path' => $path, 'items' => $this->sf_list($repo_id, $path)]);
+    }
+
+    /** POST: forgets the Seafile token, so the dialog offers to log in with another account. */
+    public function action_logout(): void
+    {
+        $this->guard('POST');
+        $this->rc->user->save_prefs([self::PREF_TOKEN => '']);
+        unset($_SESSION['seafile_account']);
+        $this->json(['ok' => true]);
     }
 
     /** POST: source, [repo_id,] path [, expire_days, password] → share link. */
@@ -761,6 +772,33 @@ class seafile_links extends rcube_plugin
         usort($repos, static fn (array $a, array $b): int => strnatcasecmp($a['name'], $b['name']));
 
         return $repos;
+    }
+
+    /**
+     * Account the stored token belongs to, cached in the session per token.
+     * @return array{name:string, email:string, server:string}|null
+     */
+    private function sf_account(): ?array
+    {
+        $key = sha1((string) $this->get_token());
+        $cached = $_SESSION['seafile_account'] ?? null;
+        if (is_array($cached) && ($cached['key'] ?? '') === $key) {
+            return $cached['data'];
+        }
+
+        $res = $this->sf_api('GET', '/api2/account/info/');
+        $data = null;
+        if ($res['status'] === 200 && is_array($res['data'])) {
+            $email = (string) ($res['data']['contact_email'] ?? '') ?: (string) ($res['data']['email'] ?? '');
+            $data = [
+                'name' => (string) ($res['data']['name'] ?? ''),
+                'email' => str_ends_with($email, '@auth.local') ? '' : $email,
+                'server' => (string) parse_url((string) $this->get_url(), PHP_URL_HOST),
+            ];
+        }
+        $_SESSION['seafile_account'] = ['key' => $key, 'data' => $data];
+
+        return $data;
     }
 
     /** @return list<array{type:string, name:string, size:int, mtime:int}> */

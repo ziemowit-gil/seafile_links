@@ -119,6 +119,8 @@ html.dark-mode .seafile-dialog {
 
 .seafile-link-options .seafile-check { grid-column: 1 / -1; }
 
+.seafile-account { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem; padding: .5rem 0; border-top: 1px solid rgba(0,0,0,.12); }
+.seafile-account p { margin: 0; }
 .seafile-nav { display: flex; flex-direction: column; gap: .5rem; }
 .seafile-tools { display: flex; flex-wrap: wrap; gap: .5rem; }
 .seafile-file-input { display: none; }

@@ -415,13 +415,14 @@
                 else data = await this.call('seafile_browse');
 
                 if (source !== this.source) return;
+                if (data.type === 'repos' && 'account' in data) this.src.account = data.account;
                 this.state = data.type === 'repos'
                     ? { view: 'repos', repo: null, path: '/', items: data.items }
                     : { view: 'dir', repo: repo || null, path: data.path, items: data.items };
                 this.setBusy(false);
                 this.renderBrowser(focusList);
                 const count = data.items.length;
-                this.say(count ? t('loaded', { n: count }) : t('empty'));
+                this.say(count ? t('loaded', { n: count }) : t(data.type === 'repos' ? 'empty_repos' : 'empty'));
             } catch (err) {
                 if (err.source === this.source) this.handleError(err);
             }
@@ -429,11 +430,43 @@
 
         renderBrowser(focusList) {
             this.body.textContent = '';
-            this.body.append(this.renderModes(), this.renderNav(), this.renderList(), this.renderFooter());
+            this.body.append(this.renderModes(), this.renderAccount(), this.renderNav(), this.renderList(), this.renderFooter());
             this.syncMode();
             if (focusList) {
                 const first = this.body.querySelector('.seafile-list button:not(:disabled)') || this.body.querySelector('.seafile-back');
                 if (first) first.focus();
+            }
+        }
+
+        renderAccount() {
+            if (this.source === 'nextcloud') return '';
+            const acc = this.src.account;
+            let who = t('account_unknown');
+            if (acc) {
+                const name = acc.name && acc.email ? acc.name + ' (' + acc.email + ')' : (acc.name || acc.email || t('account_unknown'));
+                who = acc.server ? t('account_on', { account: name, server: acc.server }) : name;
+            }
+            return el('div', { class: 'seafile-account' },
+                el('p', {}, t('account_label') + ' ', el('strong', { text: who })),
+                el('button', {
+                    type: 'button', class: 'btn btn-secondary', text: t('account_change'),
+                    onclick: () => this.logoutSeafile(),
+                }));
+        }
+
+        async logoutSeafile() {
+            if (this.busy) return;
+            this.setBusy(true, t('account_logging_out'));
+            try {
+                await this.call('seafile_logout', { method: 'POST' });
+                this.src.configured = false;
+                this.src.account = null;
+                this.state = { view: 'repos', repo: null, path: '/', items: [] };
+                this.setBusy(false);
+                this.renderLogin();
+                this.say(t('account_logged_out'));
+            } catch (err) {
+                this.handleError(err);
             }
         }
 
@@ -551,7 +584,7 @@
             const list = el('ul', { class: 'seafile-list', 'aria-label': view === 'repos' ? t('libraries') : t('folder_content') });
 
             if (!items.length) {
-                list.append(el('li', { class: 'seafile-empty', text: t('empty') }));
+                list.append(el('li', { class: 'seafile-empty', text: t(view === 'repos' ? 'empty_repos' : 'empty') }));
                 return list;
             }
 
